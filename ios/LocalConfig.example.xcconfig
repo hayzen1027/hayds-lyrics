@@ -1,0 +1,6 @@
+// Copy this file to `LocalConfig.xcconfig` (gitignored) to bake your credentials at build time,
+// OR leave it unset and paste your Spotify Client ID inside the app's Settings sheet.
+
+SPOTIFY_CLIENT_ID = your_spotify_client_id_here
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+BUNDLE_ID_PREFIX = com.yourname

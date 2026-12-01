@@ -1,0 +1,8 @@
+// Base open-source build defaults.
+// Create `LocalConfig.xcconfig` (gitignored) to privately override any setting below.
+
+SPOTIFY_CLIENT_ID =
+DEVELOPMENT_TEAM =
+BUNDLE_ID_PREFIX = com.carplaylyrics
+
+#include? "LocalConfig.xcconfig"

@@ -1,0 +1,15 @@
+# macOS & Xcode generated files
+.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Private developer signing & Spotify overrides
+ios/LocalConfig.xcconfig
+.env
+.env.*
