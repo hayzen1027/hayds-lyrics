@@ -17,11 +17,11 @@ struct CarPlayLyricsApp: App {
             ContentView(localBridge: localBridge, sync: sync)
                 .onAppear {
                     sync.start()
-                    localBridge.connectIfPossible()
+                    sync.reconnectNow()
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
-                        localBridge.connectIfPossible()
+                        sync.reconnectNow()
                     }
                 }
                 .onOpenURL { url in

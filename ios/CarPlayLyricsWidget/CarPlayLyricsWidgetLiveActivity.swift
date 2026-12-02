@@ -5,25 +5,22 @@ import WidgetKit
 struct CarPlayLyricsLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: LyricsActivityAttributes.self) { context in
-            LiveActivityBannerView(
-                attributes: context.attributes,
-                state: context.state
-            )
-            .activityBackgroundTint(Color(red: 0.04, green: 0.06, blue: 0.11).opacity(0.92))
-            .activitySystemActionForegroundColor(.mint)
+            LiveActivityBannerView(state: context.state)
+                .activityBackgroundTint(Color(red: 0.04, green: 0.06, blue: 0.11).opacity(0.92))
+                .activitySystemActionForegroundColor(.mint)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 5) {
-                        Image(systemName: "waveform")
+                        Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
                             .foregroundStyle(.mint)
-                        Text(context.attributes.trackTitle)
+                        Text(context.state.trackTitle)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.attributes.artistName)
+                    Text(context.state.artistName)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -67,7 +64,6 @@ struct CarPlayLyricsLiveActivity: Widget {
 }
 
 private struct LiveActivityBannerView: View {
-    let attributes: LyricsActivityAttributes
     let state: LyricsActivityAttributes.ContentState
 
     @Environment(\.activityFamily) private var activityFamily
@@ -82,17 +78,20 @@ private struct LiveActivityBannerView: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.mint)
 
-                Text(isSmallCarPlay ? attributes.trackTitle : "\(attributes.trackTitle) · \(attributes.artistName)")
+                Text(isSmallCarPlay ? state.trackTitle : "\(state.trackTitle) · \(state.artistName)")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.68))
                     .lineLimit(1)
 
                 Spacer(minLength: 0)
 
-                if !isSmallCarPlay, state.isPlaying, let endDate = state.trackEndDate {
-                    Text(timerInterval: Date()...endDate, countsDown: true)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.5))
+                if !isSmallCarPlay, !state.isPlaying {
+                    Text("PAUSED")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
                 }
             }
             .environment(\.layoutDirection, .leftToRight)

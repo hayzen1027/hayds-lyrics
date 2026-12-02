@@ -111,38 +111,39 @@ public struct LyricsWidgetSnapshot: Codable, Sendable {
 
 public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
     public struct ContentState: Codable, Hashable, Sendable {
+        public let trackTitle: String
+        public let artistName: String
         public let currentLine: String
         public let translatedLine: String?
         public let nextLine: String?
         public let direction: ScriptDirection
         public let isPlaying: Bool
         public let progress: Double
-        public let trackEndDate: Date?
 
         public init(
+            trackTitle: String,
+            artistName: String,
             currentLine: String,
             translatedLine: String?,
             nextLine: String?,
             direction: ScriptDirection,
             isPlaying: Bool,
-            progress: Double,
-            trackEndDate: Date?
+            progress: Double
         ) {
-            self.currentLine = currentLine
-            self.translatedLine = translatedLine
-            self.nextLine = nextLine
+            self.trackTitle = String(trackTitle.prefix(90))
+            self.artistName = String(artistName.prefix(80))
+            self.currentLine = String(currentLine.prefix(180))
+            self.translatedLine = translatedLine.map { String($0.prefix(180)) }
+            self.nextLine = nextLine.map { String($0.prefix(140)) }
             self.direction = direction
             self.isPlaying = isPlaying
-            self.progress = progress
-            self.trackEndDate = trackEndDate
+            self.progress = min(1.0, max(0.0, progress))
         }
     }
 
-    public let trackTitle: String
-    public let artistName: String
+    public let sessionName: String
 
-    public init(trackTitle: String, artistName: String) {
-        self.trackTitle = trackTitle
-        self.artistName = artistName
+    public init(sessionName: String = "Hayd's Lyrics") {
+        self.sessionName = sessionName
     }
 }

@@ -45,8 +45,14 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
 
     var onPlayerSnapshot: ((LocalPlayerSnapshot) -> Void)?
     var onConnectionChanged: ((Bool) -> Void)?
+    var onUnlinked: (() -> Void)?
+
+    var currentAccessToken: String? { accessToken }
+    var isActuallyConnected: Bool { appRemote?.isConnected == true }
 
     private var lastArtworkTrackURI: String = ""
+    private var inFlightArtworkURI: String = ""
+    private var connectingStartedAt: Date?
     private var accessToken: String?
     private var appRemote: SPTAppRemote?
 
@@ -76,6 +82,10 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         if appRemote?.isConnected == true {
             appRemote?.disconnect()
         }
+        isConnected = false
+        isConnecting = false
+        connectingStartedAt = nil
+
         let cid = resolvedClientID
         guard !cid.isEmpty else {
             appRemote = nil
@@ -94,7 +104,8 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         return !accessToken.isEmpty
     }
 
-    /// Wakes the installed Spotify iOS app to authorize local IPC and redirects right back via `carplaylyrics://callback`.
+    /// Wakes the installed Spotify iOS app to authorize local IPC + playback-read fallback scopes
+    /// and redirects right back via `carplaylyrics://callback`.
     func authorizeWithSpotifyApp() {
         guard !resolvedClientID.isEmpty else {
             lastError = "Add your Spotify Client ID in Settings first."
@@ -105,11 +116,17 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         }
         lastError = nil
         isConnecting = true
+        connectingStartedAt = Date()
 
-        appRemote?.authorizeAndPlayURI("") { [weak self] spotifyInstalled in
+        appRemote?.authorizeAndPlayURI(
+            "",
+            asRadio: false,
+            additionalScopes: ["user-read-currently-playing", "user-read-playback-state"]
+        ) { [weak self] spotifyInstalled in
             Task { @MainActor in
                 if !spotifyInstalled {
                     self?.isConnecting = false
+                    self?.connectingStartedAt = nil
                     self?.lastError = "Spotify is not installed on this iPhone."
                 }
             }
@@ -132,28 +149,57 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
             lastError = nil
             remote.connectionParameters.accessToken = token
             isConnecting = true
+            connectingStartedAt = Date()
             remote.connect()
             return
         }
 
         if let errDesc = params[SPTAppRemoteErrorDescriptionKey] {
             isConnecting = false
+            connectingStartedAt = nil
             lastError = "Couldn't link Spotify (\(errDesc)). Make sure a song is playing in Spotify and try again."
         }
     }
 
-    /// Reconnects silently on foreground resume whenever a local IPC token is already stored.
+    /// Reconnects when a local IPC token is stored, with a 4.5s watchdog against wedged `isConnecting` states.
     func connectIfPossible() {
+        if appRemote?.isConnected == true {
+            isConnected = true
+            isConnecting = false
+            connectingStartedAt = nil
+            return
+        }
+
+        isConnected = false
+
+        if isConnecting {
+            let elapsed = Date().timeIntervalSince(connectingStartedAt ?? .distantPast)
+            if elapsed > 4.5 {
+                isConnecting = false
+                connectingStartedAt = nil
+            } else {
+                return
+            }
+        }
+
         guard let remote = appRemote,
               let token = accessToken, !token.isEmpty else { return }
-        guard !remote.isConnected, !isConnecting else { return }
+
         remote.connectionParameters.accessToken = token
         isConnecting = true
+        connectingStartedAt = Date()
         remote.connect()
+    }
+
+    func resetConnectionWatchdogAndReconnect() {
+        isConnecting = false
+        connectingStartedAt = nil
+        connectIfPossible()
     }
 
     func disconnectIfConnected() {
         isConnecting = false
+        connectingStartedAt = nil
         if appRemote?.isConnected == true {
             appRemote?.disconnect()
         }
@@ -165,15 +211,35 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         accessToken = nil
         currentArtwork = nil
         lastArtworkTrackURI = ""
+        inFlightArtworkURI = ""
         lastError = nil
         Self.deleteKeychain(key: Self.tokenKeychainKey)
+        onUnlinked?()
     }
 
+    /// Polls lightweight player state only; artwork is fetched on `@MainActor` solely when the track changes.
     func refreshStateNow() {
-        guard let remote = appRemote, remote.isConnected else { return }
-        remote.playerAPI?.getPlayerState { [weak self] result, _ in
+        guard let remote = appRemote, remote.isConnected else {
+            isConnected = false
+            return
+        }
+        remote.playerAPI?.getPlayerState { [weak self] result, error in
+            if error != nil {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isConnected = (self.appRemote?.isConnected == true)
+                }
+                return
+            }
             guard let state = result as? any SPTAppRemotePlayerState else { return }
-            Self.forwardStateAndArtwork(state: state, remote: remote, bridge: self)
+            let snapshot = Self.extractSnapshot(from: state)
+            let trackItem = state.track
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isConnected = (self.appRemote?.isConnected == true)
+                self.onPlayerSnapshot?(snapshot)
+                self.fetchArtworkIfNeeded(forTrackURI: snapshot.trackURI, trackItem: trackItem)
+            }
         }
     }
 
@@ -203,17 +269,35 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         remote.playerAPI?.seek(toPosition: max(0, ms), callback: nil)
     }
 
-    fileprivate func applyArtworkData(_ data: Data?, forTrackURI uri: String) {
-        guard let data, let image = UIImage(data: data) else { return }
-        lastArtworkTrackURI = uri
+    func applyExternalArtwork(_ image: UIImage, forTrackID trackID: String) {
+        guard !trackID.isEmpty else { return }
+        lastArtworkTrackURI = trackID
         currentArtwork = image
     }
 
-    fileprivate func shouldFetchArtwork(forTrackURI uri: String) -> Bool {
-        !uri.isEmpty && (uri != lastArtworkTrackURI || currentArtwork == nil)
-    }
+    // MARK: - Artwork Deduplication & Snapshot Extraction
 
-    // MARK: - Snapshot & Artwork Extraction
+    private func fetchArtworkIfNeeded(forTrackURI trackURI: String, trackItem: any SPTAppRemoteTrack) {
+        guard !trackURI.isEmpty else { return }
+        let needsArtwork = (trackURI != lastArtworkTrackURI || currentArtwork == nil)
+        guard needsArtwork, inFlightArtworkURI != trackURI else { return }
+        guard let imageAPI = appRemote?.imageAPI, appRemote?.isConnected == true else { return }
+
+        inFlightArtworkURI = trackURI
+        imageAPI.fetchImage(forItem: trackItem, with: CGSize(width: 640, height: 640)) { [weak self] result, _ in
+            let imgData = (result as? UIImage)?.jpegData(compressionQuality: 0.88)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.inFlightArtworkURI == trackURI {
+                    self.inFlightArtworkURI = ""
+                }
+                if let imgData, let image = UIImage(data: imgData) {
+                    self.lastArtworkTrackURI = trackURI
+                    self.currentArtwork = image
+                }
+            }
+        }
+    }
 
     nonisolated fileprivate static func extractSnapshot(from state: any SPTAppRemotePlayerState) -> LocalPlayerSnapshot {
         let track = state.track
@@ -231,33 +315,6 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
             isAdOrPodcast: track.isAdvertisement || track.isPodcast || track.isEpisode,
             capturedAt: Date()
         )
-    }
-
-    nonisolated fileprivate static func forwardStateAndArtwork(
-        state: any SPTAppRemotePlayerState,
-        remote: SPTAppRemote?,
-        bridge: SpotifyLocalBridge?
-    ) {
-        let snapshot = extractSnapshot(from: state)
-        let trackItem = state.track
-        let trackURI = snapshot.trackURI
-
-        Task { @MainActor [weak bridge] in
-            guard let bridge else { return }
-            bridge.onPlayerSnapshot?(snapshot)
-        }
-
-        guard let imageAPI = remote?.imageAPI, !trackURI.isEmpty else { return }
-        imageAPI.fetchImage(forItem: trackItem, with: CGSize(width: 640, height: 640)) { [weak bridge] result, _ in
-            guard let img = result as? UIImage,
-                  let imgData = img.jpegData(compressionQuality: 0.88) else {
-                return
-            }
-            Task { @MainActor [weak bridge] in
-                guard let bridge, bridge.shouldFetchArtwork(forTrackURI: trackURI) else { return }
-                bridge.applyArtworkData(imgData, forTrackURI: trackURI)
-            }
-        }
     }
 
     // MARK: - Keychain Helpers
@@ -298,18 +355,29 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
 extension SpotifyLocalBridge: SPTAppRemoteDelegate, SPTAppRemotePlayerStateDelegate {
     nonisolated func appRemoteDidEstablishConnection(_ appRemote: SPTAppRemote) {
         appRemote.playerAPI?.delegate = self
-        appRemote.playerAPI?.subscribe(toPlayerState: { [weak self, weak appRemote] result, _ in
-            if let state = result as? any SPTAppRemotePlayerState {
-                Self.forwardStateAndArtwork(state: state, remote: appRemote, bridge: self)
+        appRemote.playerAPI?.subscribe(toPlayerState: { [weak self] result, _ in
+            guard let state = result as? any SPTAppRemotePlayerState else { return }
+            let snapshot = Self.extractSnapshot(from: state)
+            let trackItem = state.track
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.onPlayerSnapshot?(snapshot)
+                self.fetchArtworkIfNeeded(forTrackURI: snapshot.trackURI, trackItem: trackItem)
             }
         })
-        appRemote.playerAPI?.getPlayerState { [weak self, weak appRemote] result, _ in
-            if let state = result as? any SPTAppRemotePlayerState {
-                Self.forwardStateAndArtwork(state: state, remote: appRemote, bridge: self)
+        appRemote.playerAPI?.getPlayerState { [weak self] result, _ in
+            guard let state = result as? any SPTAppRemotePlayerState else { return }
+            let snapshot = Self.extractSnapshot(from: state)
+            let trackItem = state.track
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.onPlayerSnapshot?(snapshot)
+                self.fetchArtworkIfNeeded(forTrackURI: snapshot.trackURI, trackItem: trackItem)
             }
         }
         Task { @MainActor [weak self] in
             self?.isConnecting = false
+            self?.connectingStartedAt = nil
             self?.isConnected = true
             self?.lastError = nil
             self?.onConnectionChanged?(true)
@@ -317,20 +385,29 @@ extension SpotifyLocalBridge: SPTAppRemoteDelegate, SPTAppRemotePlayerStateDeleg
     }
 
     nonisolated func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: (any Error)?) {
-        let desc = error?.localizedDescription
+        let desc = error?.localizedDescription ?? ""
         Task { @MainActor [weak self] in
-            self?.isConnecting = false
-            self?.isConnected = false
-            if let desc, !desc.isEmpty {
-                self?.lastError = "Paused — play a song in Spotify to reconnect."
+            guard let self else { return }
+            self.isConnecting = false
+            self.connectingStartedAt = nil
+            self.isConnected = false
+
+            let lower = desc.lowercased()
+            if lower.contains("token") || lower.contains("unauthoriz") || lower.contains("expired") || lower.contains("revoked") {
+                self.accessToken = nil
+                Self.deleteKeychain(key: Self.tokenKeychainKey)
+                self.lastError = "Spotify session expired — tap Link Spotify App."
+            } else if !desc.isEmpty {
+                self.lastError = "Paused — play a song in Spotify to reconnect."
             }
-            self?.onConnectionChanged?(false)
+            self.onConnectionChanged?(false)
         }
     }
 
     nonisolated func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: (any Error)?) {
         Task { @MainActor [weak self] in
             self?.isConnecting = false
+            self?.connectingStartedAt = nil
             self?.isConnected = false
             self?.onConnectionChanged?(false)
         }
@@ -339,22 +416,11 @@ extension SpotifyLocalBridge: SPTAppRemoteDelegate, SPTAppRemotePlayerStateDeleg
     nonisolated func playerStateDidChange(_ playerState: any SPTAppRemotePlayerState) {
         let snapshot = Self.extractSnapshot(from: playerState)
         let trackItem = playerState.track
-        let trackURI = snapshot.trackURI
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.onPlayerSnapshot?(snapshot)
-            if self.shouldFetchArtwork(forTrackURI: trackURI), let imageAPI = self.appRemote?.imageAPI {
-                imageAPI.fetchImage(forItem: trackItem, with: CGSize(width: 640, height: 640)) { [weak self] result, _ in
-                    guard let img = result as? UIImage,
-                          let imgData = img.jpegData(compressionQuality: 0.88) else {
-                        return
-                    }
-                    Task { @MainActor [weak self] in
-                        self?.applyArtworkData(imgData, forTrackURI: trackURI)
-                    }
-                }
-            }
+            self.fetchArtworkIfNeeded(forTrackURI: snapshot.trackURI, trackItem: trackItem)
         }
     }
 }
