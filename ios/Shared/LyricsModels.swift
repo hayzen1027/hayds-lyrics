@@ -109,45 +109,6 @@ public struct LyricsWidgetSnapshot: Codable, Sendable {
     }
 }
 
-public struct TimedLyricCue: Codable, Hashable, Sendable {
-    public let startEpoch: Double
-    public let endEpoch: Double
-    public let text: String
-    public let subtext: String?
-    public let isTranslated: Bool
-    public let isRTL: Bool
-
-    private enum CodingKeys: String, CodingKey {
-        case startEpoch = "s"
-        case endEpoch = "e"
-        case text = "t"
-        case subtext = "u"
-        case isTranslated = "x"
-        case isRTL = "r"
-    }
-
-    public var startDate: Date { Date(timeIntervalSince1970: startEpoch) }
-    public var endDate: Date { Date(timeIntervalSince1970: endEpoch) }
-
-    public init(
-        startEpoch: Double,
-        endEpoch: Double,
-        text: String,
-        subtext: String?,
-        isTranslated: Bool,
-        isRTL: Bool
-    ) {
-        let roundedStart = (startEpoch * 20.0).rounded() / 20.0
-        let roundedEnd = (endEpoch * 20.0).rounded() / 20.0
-        self.startEpoch = roundedStart
-        self.endEpoch = max(roundedStart + 0.25, roundedEnd)
-        self.text = String(text.prefix(110))
-        self.subtext = subtext.map { String($0.prefix(100)) }
-        self.isTranslated = isTranslated
-        self.isRTL = isRTL
-    }
-}
-
 public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
     public struct ContentState: Codable, Hashable, Sendable {
         public let trackTitle: String
@@ -159,7 +120,6 @@ public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
         public let isPlaying: Bool
         public let trackStartDate: Date?
         public let trackEndDate: Date?
-        public let timedCues: [TimedLyricCue]
 
         public init(
             trackTitle: String,
@@ -170,8 +130,7 @@ public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
             direction: ScriptDirection,
             isPlaying: Bool,
             trackStartDate: Date?,
-            trackEndDate: Date?,
-            timedCues: [TimedLyricCue] = []
+            trackEndDate: Date?
         ) {
             self.trackTitle = String(trackTitle.prefix(90))
             self.artistName = String(artistName.prefix(80))
@@ -182,7 +141,6 @@ public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
             self.isPlaying = isPlaying
             self.trackStartDate = trackStartDate
             self.trackEndDate = trackEndDate
-            self.timedCues = timedCues
         }
     }
 

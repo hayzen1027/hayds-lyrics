@@ -11,11 +11,6 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var showingOffsetDrawer = false
 
-    init(localBridge: SpotifyLocalBridge, sync: SpotifyPlaybackSync) {
-        self.localBridge = localBridge
-        self.sync = sync
-    }
-
     private let supportedTargetLanguages: [(code: String, label: String, short: String)] = [
         ("off", "Original Only (No Translation)", "Off"),
         ("en", "English", "EN"),
@@ -777,8 +772,8 @@ private struct SettingsSheetView: View {
                     }
                 }
 
-                Section("CarPlay & Live Lyrics Tips") {
-                    Label("Live Activity lyrics advance automatically on Lock Screen, Notification Center, Dynamic Island, and CarPlay Dashboard.", systemImage: "car.fill")
+                Section("CarPlay Dashboard Tips") {
+                    Label("Live Activities mirror onto your CarPlay Dashboard automatically while a song plays.", systemImage: "car.fill")
                     Label("Tap any lyric line to jump straight to that verse in Spotify.", systemImage: "hand.tap.fill")
                     Label("Use the bottom Sync pill to fine-tune Bluetooth speaker delay per song.", systemImage: "speaker.wave.2.fill")
                 }

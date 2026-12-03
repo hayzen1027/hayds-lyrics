@@ -60,11 +60,10 @@ final class SpotifyPlaybackSync: ObservableObject {
     private var pendingForceActivityUpdate: Bool = false
     private var activityUpdateStartedAt: Date = .distantPast
     private var lastActivityPushAt: Date = .distantPast
+    private var lastSyncedLineForActivity: Int?
     private var lastSyncedTrackIdForActivity: String?
     private var lastSyncedPlayingForActivity: Bool?
     private var lastPushedActivityState: LyricsActivityAttributes.ContentState?
-    private var lastPushedWindowCoverageEnd: Date = .distantPast
-    private var lastPushedCoversTrackEnd: Bool = false
     private var currentActivityBackgroundPushes: Int = 0
     private var needsFreshForegroundActivity: Bool = true
     private var activityPushCount: Int = 0
@@ -159,7 +158,7 @@ final class SpotifyPlaybackSync: ObservableObject {
 
     /// Called when the app returns to foreground so any dropped local IPC socket recovers immediately.
     func reconnectNow() {
-        if Activity<LyricsActivityAttributes>.activities.allSatisfy({ $0.activityState != .active }) {
+        if currentActivityBackgroundPushes >= 10 {
             needsFreshForegroundActivity = true
         }
         if localBridge.hasSavedToken {
@@ -309,8 +308,7 @@ final class SpotifyPlaybackSync: ObservableObject {
             displayPositionMs = positionMs
             userOffsetMs = SharedStore.loadOffsetMs(forTrackId: track.id)
             activeLineIndex = nil
-            lastPushedWindowCoverageEnd = .distantPast
-            lastPushedCoversTrackEnd = false
+            lastSyncedLineForActivity = nil
             statusText = "Searching LRCLIB…"
 
             let fetched = await lrclib.fetchLyrics(for: track)
@@ -429,11 +427,6 @@ final class SpotifyPlaybackSync: ObservableObject {
                 let nextIdx = LRCParser.activeLineIndex(in: lines, positionMs: pos, userOffsetMs: userOffsetMs)
                 if nextIdx != activeLineIndex {
                     activeLineIndex = nextIdx
-                }
-                if isPlaying,
-                   !lastPushedCoversTrackEnd,
-                   now.timeIntervalSince(lastActivityPushAt) >= 22.0,
-                   lastPushedWindowCoverageEnd.timeIntervalSince(now) <= 18.0 {
                     triggerLiveActivitySync(force: false)
                 }
             }
@@ -463,9 +456,7 @@ final class SpotifyPlaybackSync: ObservableObject {
             "frequentPushesEnabled": ActivityAuthorizationInfo().frequentPushesEnabled,
             "activitiesCount": Activity<LyricsActivityAttributes>.activities.count,
             "bgPushCount": currentActivityBackgroundPushes,
-            "timedCuesCount": lastPushedActivityState?.timedCues.count ?? 0,
-            "windowSecRemaining": Int(max(0, lastPushedWindowCoverageEnd.timeIntervalSinceNow)),
-            "coversTrackEnd": lastPushedCoversTrackEnd
+            "lastLineLength": lastPushedActivityState?.currentLine.count ?? 0
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("sync_telemetry.json")
@@ -551,17 +542,16 @@ final class SpotifyPlaybackSync: ObservableObject {
         WidgetCenter.shared.reloadTimelines(ofKind: "CarPlayLyricsWidget")
     }
 
-    /// Non-blocking, coalescing Live Activity dispatcher; pushes rolling cue batches sparsely so SpringBoard drives line transitions.
+    /// Non-blocking, coalescing Live Activity dispatcher; never drops pending line updates.
     private func triggerLiveActivitySync(force: Bool) {
         guard isLiveActivityEnabledByUser, (currentTrack != nil || localBridge.hasSavedToken) else { return }
 
         let targetTrackId = currentTrack?.id ?? "__idle__"
-        let needsWindowRefill = !lastPushedCoversTrackEnd && lastPushedWindowCoverageEnd.timeIntervalSince(Date()) <= 18.0
         if activityUpdateTask == nil,
            !force,
+           lastSyncedLineForActivity == activeLineIndex,
            lastSyncedTrackIdForActivity == targetTrackId,
-           lastSyncedPlayingForActivity == isPlaying,
-           !needsWindowRefill {
+           lastSyncedPlayingForActivity == isPlaying {
             return
         }
 
@@ -596,16 +586,13 @@ final class SpotifyPlaybackSync: ObservableObject {
                     break
                 }
 
-                let minInterval: TimeInterval
-                if isForced {
-                    minInterval = 0.4
-                } else {
-                    minInterval = (UIApplication.shared.applicationState == .active) ? 0.35 : 20.0
-                }
-                let elapsed = Date().timeIntervalSince(self.lastActivityPushAt)
-                if elapsed < minInterval {
-                    let remainingNs = UInt64((minInterval - elapsed) * 1_000_000_000)
-                    try? await Task.sleep(nanoseconds: remainingNs)
+                if !isForced {
+                    let minInterval: TimeInterval = (UIApplication.shared.applicationState == .active) ? 0.35 : 1.80
+                    let elapsed = Date().timeIntervalSince(self.lastActivityPushAt)
+                    if elapsed < minInterval {
+                        let remainingNs = UInt64((minInterval - elapsed) * 1_000_000_000)
+                        try? await Task.sleep(nanoseconds: remainingNs)
+                    }
                 }
 
                 guard !Task.isCancelled,
@@ -615,17 +602,18 @@ final class SpotifyPlaybackSync: ObservableObject {
                 }
 
                 let loopTrackId = self.currentTrack?.id ?? "__idle__"
-                let built = self.buildActivityPayload(at: Date())
+                let state = self.buildActivityContentState(at: Date())
                 let hasUsableActivity = Activity<LyricsActivityAttributes>.activities.contains {
                     $0.activityState == .active || $0.activityState == .stale
                 }
 
                 if !self.needsFreshForegroundActivity,
                    hasUsableActivity,
-                   self.lastPushedActivityState == built.state {
+                   self.lastPushedActivityState == state {
                     continue
                 }
 
+                self.lastSyncedLineForActivity = self.activeLineIndex
                 self.lastSyncedTrackIdForActivity = loopTrackId
                 self.lastSyncedPlayingForActivity = self.isPlaying
                 self.lastActivityPushAt = Date()
@@ -637,16 +625,14 @@ final class SpotifyPlaybackSync: ObservableObject {
                     self.isRequestingActivity = true
                 }
                 let running = await Self.syncSingleActivity(
-                    state: built.state,
+                    state: state,
                     canRequestNew: canRequest,
                     recreateInForeground: recreateInForeground
                 )
                 self.isRequestingActivity = false
                 self.isLiveActivityRunning = running
                 if running {
-                    self.lastPushedActivityState = built.state
-                    self.lastPushedWindowCoverageEnd = built.coverageEnd
-                    self.lastPushedCoversTrackEnd = built.coversTrackEnd
+                    self.lastPushedActivityState = state
                     if recreateInForeground || !hasUsableActivity {
                         self.needsFreshForegroundActivity = false
                         self.currentActivityBackgroundPushes = 0
@@ -729,13 +715,9 @@ final class SpotifyPlaybackSync: ObservableObject {
         }
     }
 
-    private func buildActivityPayload(at date: Date) -> (
-        state: LyricsActivityAttributes.ContentState,
-        coverageEnd: Date,
-        coversTrackEnd: Bool
-    ) {
+    private func buildActivityContentState(at date: Date) -> LyricsActivityAttributes.ContentState {
         guard let track = currentTrack else {
-            let idle = LyricsActivityAttributes.ContentState(
+            return LyricsActivityAttributes.ContentState(
                 trackTitle: "Hayd's Lyrics",
                 artistName: "Spotify Linked",
                 currentLine: "Play any song in Spotify",
@@ -744,10 +726,8 @@ final class SpotifyPlaybackSync: ObservableObject {
                 direction: .ltr,
                 isPlaying: false,
                 trackStartDate: nil,
-                trackEndDate: nil,
-                timedCues: []
+                trackEndDate: nil
             )
-            return (idle, date.addingTimeInterval(3600), true)
         }
 
         let lines = lyrics?.lines ?? []
@@ -769,138 +749,17 @@ final class SpotifyPlaybackSync: ObservableObject {
             endDate = nil
         }
 
-        let fallbackCurrent = current?.text ?? (lyrics?.isInstrumental == true ? "♪ Instrumental ♪" : "♪ … ♪")
-        let fallbackTranslated = showTranslation ? current?.translatedText : nil
-        let fallbackDirection = current?.direction ?? .ltr
-
-        var candidateCues: [TimedLyricCue] = []
-        var coversTrackEnd = lines.isEmpty
-
-        if isPlaying, !lines.isEmpty {
-            let nowEpoch = date.timeIntervalSince1970
-            let songOriginEpoch = nowEpoch - (Double(pos) / 1000.0)
-            let songEndEpoch = max(nowEpoch + 1.0, songOriginEpoch + (Double(duration) / 1000.0))
-
-            struct CueEvent {
-                let wallStart: Double
-                let text: String
-                let translated: String?
-                let direction: ScriptDirection
-            }
-
-            var events: [CueEvent] = []
-            events.reserveCapacity(lines.count)
-            for line in lines {
-                let wallStart = songOriginEpoch + (Double(line.timeMs - userOffsetMs) / 1000.0)
-                let cleanText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let displayText = cleanText.isEmpty ? "♪ … ♪" : cleanText
-                let cleanTrans = line.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let transText = (cleanTrans?.isEmpty == false) ? cleanTrans : nil
-                let evt = CueEvent(
-                    wallStart: wallStart,
-                    text: displayText,
-                    translated: transText,
-                    direction: line.direction
-                )
-                if let last = events.last, (wallStart - last.wallStart) < 0.25 {
-                    events[events.count - 1] = evt
-                } else {
-                    events.append(evt)
-                }
-            }
-
-            if !events.isEmpty {
-                var estimatedUtf8 = 0
-                let maxCues = 18
-                let maxEstimatedUtf8 = 2_400
-
-                var packStartIdx = 0
-                if events[0].wallStart > nowEpoch + 0.25 {
-                    let introCue = TimedLyricCue(
-                        startEpoch: nowEpoch,
-                        endEpoch: events[0].wallStart,
-                        text: "♪ … ♪",
-                        subtext: events[0].text,
-                        isTranslated: false,
-                        isRTL: false
-                    )
-                    candidateCues.append(introCue)
-                    estimatedUtf8 += introCue.text.utf8.count + (introCue.subtext?.utf8.count ?? 0) + 44
-                } else {
-                    var activeEvtIdx = 0
-                    for i in events.indices where events[i].wallStart <= nowEpoch + 0.05 {
-                        activeEvtIdx = i
-                    }
-                    packStartIdx = activeEvtIdx
-                }
-
-                var k = packStartIdx
-                while k < events.count && candidateCues.count < maxCues {
-                    let evt = events[k]
-                    let isFirstCue = candidateCues.isEmpty
-                    let cueStart = isFirstCue ? min(nowEpoch, evt.wallStart) : evt.wallStart
-                    let cueEnd = (k + 1 < events.count)
-                        ? events[k + 1].wallStart
-                        : max(cueStart + 1.0, songEndEpoch)
-
-                    let subtext: String?
-                    let isTranslated: Bool
-                    if showTranslation, let tr = evt.translated, !tr.isEmpty {
-                        subtext = tr
-                        isTranslated = true
-                    } else if k + 1 < events.count {
-                        subtext = events[k + 1].text
-                        isTranslated = false
-                    } else {
-                        subtext = nil
-                        isTranslated = false
-                    }
-
-                    let cue = TimedLyricCue(
-                        startEpoch: cueStart,
-                        endEpoch: cueEnd,
-                        text: evt.text,
-                        subtext: subtext,
-                        isTranslated: isTranslated,
-                        isRTL: evt.direction == .rtl
-                    )
-                    let entryBytes = cue.text.utf8.count + (cue.subtext?.utf8.count ?? 0) + 44
-                    if !candidateCues.isEmpty && (estimatedUtf8 + entryBytes) > maxEstimatedUtf8 {
-                        break
-                    }
-                    candidateCues.append(cue)
-                    estimatedUtf8 += entryBytes
-                    k += 1
-                }
-                coversTrackEnd = (k >= events.count)
-            }
-        }
-
-        func makeState(cues: [TimedLyricCue]) -> LyricsActivityAttributes.ContentState {
-            LyricsActivityAttributes.ContentState(
-                trackTitle: track.name,
-                artistName: track.artists,
-                currentLine: fallbackCurrent,
-                translatedLine: fallbackTranslated,
-                nextLine: next?.text,
-                direction: fallbackDirection,
-                isPlaying: isPlaying,
-                trackStartDate: startDate,
-                trackEndDate: endDate,
-                timedCues: cues
-            )
-        }
-
-        var state = makeState(cues: candidateCues)
-        let encoder = JSONEncoder()
-        while ((try? encoder.encode(state).count) ?? 0) > 3_500 && candidateCues.count > 1 {
-            candidateCues.removeLast()
-            coversTrackEnd = false
-            state = makeState(cues: candidateCues)
-        }
-
-        let coverageEnd = candidateCues.last?.endDate ?? date.addingTimeInterval(60)
-        return (state, coverageEnd, coversTrackEnd)
+        return LyricsActivityAttributes.ContentState(
+            trackTitle: track.name,
+            artistName: track.artists,
+            currentLine: current?.text ?? (lyrics?.isInstrumental == true ? "♪ Instrumental ♪" : "♪ … ♪"),
+            translatedLine: showTranslation ? current?.translatedText : nil,
+            nextLine: next?.text,
+            direction: current?.direction ?? .ltr,
+            isPlaying: isPlaying,
+            trackStartDate: startDate,
+            trackEndDate: endDate
+        )
     }
 }
 
