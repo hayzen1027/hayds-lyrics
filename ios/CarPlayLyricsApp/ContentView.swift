@@ -5,11 +5,18 @@ import UIKit
 struct ContentView: View {
     @ObservedObject var localBridge: SpotifyLocalBridge
     @ObservedObject var sync: SpotifyPlaybackSync
+    @ObservedObject private var pipController: FloatingLyricsPiPController
 
     @AppStorage("hayds_target_lang") private var targetLangCode: String = "en"
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var showingSettings = false
     @State private var showingOffsetDrawer = false
+
+    init(localBridge: SpotifyLocalBridge, sync: SpotifyPlaybackSync) {
+        self.localBridge = localBridge
+        self.sync = sync
+        self.pipController = sync.pipController
+    }
 
     private let supportedTargetLanguages: [(code: String, label: String, short: String)] = [
         ("off", "Original Only (No Translation)", "Off"),
@@ -28,6 +35,10 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
+            PiPHostRepresentable(pipController: pipController)
+                .frame(width: 160, height: 44)
+                .allowsHitTesting(false)
+
             ambientArtworkBackdrop
                 .ignoresSafeArea()
 
@@ -159,6 +170,30 @@ struct ContentView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 8) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        pipController.toggleAutoPiP()
+                    } label: {
+                        Image(systemName: pipController.isAutoPiPEnabled ? "pip.fill" : "pip")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(pipController.isAutoPiPEnabled ? Color.black : Color.white)
+                            .frame(width: 34, height: 34)
+                            .background(
+                                Circle().fill(
+                                    pipController.isAutoPiPEnabled
+                                        ? AnyShapeStyle(
+                                            LinearGradient(
+                                                colors: [Color.mint, Color.cyan],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        : AnyShapeStyle(Color.white.opacity(0.12))
+                                )
+                            )
+                    }
+                    .accessibilityLabel("Toggle Floating PiP Lyrics")
+
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         Task { await sync.toggleLiveActivity() }
@@ -772,8 +807,9 @@ private struct SettingsSheetView: View {
                     }
                 }
 
-                Section("CarPlay Dashboard Tips") {
-                    Label("Live Activities mirror onto your CarPlay Dashboard automatically while a song plays.", systemImage: "car.fill")
+                Section("CarPlay & Floating Lyrics Tips") {
+                    Label("Floating PiP Lyrics pop out automatically when you swipe home so real-time verses float over any iPhone app.", systemImage: "pip.fill")
+                    Label("Keep the app open on a mount for instant line-by-line CarPlay Dashboard Live Activity updates.", systemImage: "car.fill")
                     Label("Tap any lyric line to jump straight to that verse in Spotify.", systemImage: "hand.tap.fill")
                     Label("Use the bottom Sync pill to fine-tune Bluetooth speaker delay per song.", systemImage: "speaker.wave.2.fill")
                 }

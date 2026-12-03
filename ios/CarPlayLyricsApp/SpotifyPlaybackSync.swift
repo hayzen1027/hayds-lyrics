@@ -45,6 +45,7 @@ final class SpotifyPlaybackSync: ObservableObject {
     }
 
     let localBridge: SpotifyLocalBridge
+    let pipController = FloatingLyricsPiPController()
     private let lrclib = LRCLIBClient()
     private let keepAlive = BackgroundKeepAlive()
 
@@ -71,6 +72,7 @@ final class SpotifyPlaybackSync: ObservableObject {
     private var anchorDate: Date = Date()
     private var anchorPositionMs: Int = 0
     private var lastTickAt: Date = .distantPast
+    private var lastPiPRenderAt: Date = .distantPast
     private var lastLocalSnapshotAt: Date = .distantPast
     private var lastWebFallbackPollAt: Date = .distantPast
     private var rateLimitedUntil: Date = .distantPast
@@ -80,6 +82,12 @@ final class SpotifyPlaybackSync: ObservableObject {
         self.localBridge = localBridge
         keepAlive.onAudioTick = { [weak self] in
             self?.handleTick()
+        }
+        pipController.onTogglePlayPause = { [weak localBridge, weak self] shouldPlay in
+            guard let localBridge, let self else { return }
+            if shouldPlay != self.isPlaying {
+                localBridge.togglePlayPause(currentlyPlaying: self.isPlaying)
+            }
         }
         localBridge.onPlayerSnapshot = { [weak self] snapshot in
             guard let self else { return }
@@ -113,6 +121,7 @@ final class SpotifyPlaybackSync: ObservableObject {
         guard pollTask == nil else { return }
         needsFreshForegroundActivity = true
         keepAlive.startIfNeeded()
+        refreshPiPFrame()
         startTickTimer()
         pollTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -195,6 +204,7 @@ final class SpotifyPlaybackSync: ObservableObject {
             )
         }
         persistWidgetSnapshot()
+        refreshPiPFrame()
         triggerLiveActivitySync(force: true)
     }
 
@@ -206,6 +216,7 @@ final class SpotifyPlaybackSync: ObservableObject {
         }
         self.lyrics = current
         persistWidgetSnapshot()
+        refreshPiPFrame()
         triggerLiveActivitySync(force: true)
     }
 
@@ -325,6 +336,7 @@ final class SpotifyPlaybackSync: ObservableObject {
                     )
                 }
                 persistWidgetSnapshot()
+                refreshPiPFrame()
                 triggerLiveActivitySync(force: true)
             }
         } else if playStateChanged || !serverIsPlaying || drift > driftThreshold {
@@ -339,6 +351,7 @@ final class SpotifyPlaybackSync: ObservableObject {
                 )
             }
             persistWidgetSnapshot()
+            refreshPiPFrame()
             triggerLiveActivitySync(force: true)
         }
     }
@@ -423,14 +436,55 @@ final class SpotifyPlaybackSync: ObservableObject {
         if currentTrack != nil {
             let pos = currentPositionMs(at: now)
             displayPositionMs = pos
+            var lineChanged = false
             if let lines = lyrics?.lines, !lines.isEmpty {
                 let nextIdx = LRCParser.activeLineIndex(in: lines, positionMs: pos, userOffsetMs: userOffsetMs)
                 if nextIdx != activeLineIndex {
                     activeLineIndex = nextIdx
+                    lineChanged = true
                     triggerLiveActivitySync(force: false)
                 }
             }
+            if lineChanged || (isPlaying && now.timeIntervalSince(lastPiPRenderAt) >= 1.0) {
+                refreshPiPFrame(at: now)
+            }
         }
+    }
+
+    private func refreshPiPFrame(at date: Date = Date()) {
+        lastPiPRenderAt = date
+        guard let track = currentTrack else {
+            pipController.updateFrame(
+                trackTitle: "Hayd's Lyrics",
+                artistName: localBridge.hasSavedToken ? "Spotify Linked" : "Spotify Companion",
+                currentLine: "Play any song in Spotify",
+                translatedLine: nil,
+                nextLine: "Floating lyrics sync here automatically",
+                direction: .ltr,
+                isPlaying: false,
+                progress: 0.0
+            )
+            return
+        }
+
+        let lines = lyrics?.lines ?? []
+        let pos = currentPositionMs(at: date)
+        let idx = LRCParser.activeLineIndex(in: lines, positionMs: pos, userOffsetMs: userOffsetMs)
+        let current = idx.flatMap { lines.indices.contains($0) ? lines[$0] : nil }
+        let next = idx.flatMap { lines.indices.contains($0 + 1) ? lines[$0 + 1] : nil }
+        let duration = max(1, track.durationMs)
+        let progress = min(1.0, max(0.0, Double(pos) / Double(duration)))
+
+        pipController.updateFrame(
+            trackTitle: track.name,
+            artistName: track.artists,
+            currentLine: current?.text ?? (lyrics?.isInstrumental == true ? "♪ Instrumental ♪" : "♪ … ♪"),
+            translatedLine: showTranslation ? current?.translatedText : nil,
+            nextLine: next?.text,
+            direction: current?.direction ?? .ltr,
+            isPlaying: isPlaying,
+            progress: progress
+        )
     }
 
     private func writeRuntimeTelemetry() {
@@ -587,7 +641,7 @@ final class SpotifyPlaybackSync: ObservableObject {
                 }
 
                 if !isForced {
-                    let minInterval: TimeInterval = (UIApplication.shared.applicationState == .active) ? 0.35 : 1.80
+                    let minInterval: TimeInterval = (UIApplication.shared.applicationState == .active) ? 0.35 : 8.0
                     let elapsed = Date().timeIntervalSince(self.lastActivityPushAt)
                     if elapsed < minInterval {
                         let remainingNs = UInt64((minInterval - elapsed) * 1_000_000_000)
