@@ -29,6 +29,7 @@ struct CarPlayLyricsLiveActivity: Widget {
                     let isRTL = context.state.direction == .rtl
                     VStack(alignment: isRTL ? .trailing : .leading, spacing: 4) {
                         Text(context.state.currentLine.isEmpty ? "♪" : context.state.currentLine)
+                            .id(context.state.currentLine)
                             .font(.system(.subheadline, design: .rounded, weight: .bold))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(isRTL ? .trailing : .leading)
@@ -51,6 +52,7 @@ struct CarPlayLyricsLiveActivity: Widget {
                     .foregroundStyle(.mint)
             } compactTrailing: {
                 Text(context.state.currentLine)
+                    .id(context.state.currentLine)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .frame(maxWidth: 105)
                     .lineLimit(1)
@@ -97,6 +99,7 @@ private struct LiveActivityBannerView: View {
             .environment(\.layoutDirection, .leftToRight)
 
             Text(state.currentLine.isEmpty ? "♪" : state.currentLine)
+                .id(state.currentLine)
                 .font(.system(size: isSmallCarPlay ? 16 : 19, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(isRTL ? .trailing : .leading)
@@ -122,8 +125,12 @@ private struct LiveActivityBannerView: View {
                     .frame(maxWidth: .infinity, alignment: nextRTL ? .trailing : .leading)
             }
 
-            if !isSmallCarPlay {
-                ProgressView(value: state.progress)
+            if !isSmallCarPlay,
+               state.isPlaying,
+               let start = state.trackStartDate,
+               let end = state.trackEndDate,
+               start < end {
+                ProgressView(timerInterval: start...end, countsDown: false)
                     .tint(.mint)
             }
         }

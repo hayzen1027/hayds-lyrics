@@ -118,7 +118,8 @@ public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
         public let nextLine: String?
         public let direction: ScriptDirection
         public let isPlaying: Bool
-        public let progress: Double
+        public let trackStartDate: Date?
+        public let trackEndDate: Date?
 
         public init(
             trackTitle: String,
@@ -128,7 +129,8 @@ public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
             nextLine: String?,
             direction: ScriptDirection,
             isPlaying: Bool,
-            progress: Double
+            trackStartDate: Date?,
+            trackEndDate: Date?
         ) {
             self.trackTitle = String(trackTitle.prefix(90))
             self.artistName = String(artistName.prefix(80))
@@ -137,7 +139,8 @@ public struct LyricsActivityAttributes: ActivityAttributes, Sendable {
             self.nextLine = nextLine.map { String($0.prefix(140)) }
             self.direction = direction
             self.isPlaying = isPlaying
-            self.progress = min(1.0, max(0.0, progress))
+            self.trackStartDate = trackStartDate
+            self.trackEndDate = trackEndDate
         }
     }
 
