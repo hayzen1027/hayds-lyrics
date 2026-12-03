@@ -1,15 +1,25 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 import UIKit
 
-/// Maintains a sub-audible `.mixWithOthers` audio playback stream so iOS does not suspend
-/// live lyric synchronization when exiting the app, locking the phone, or switching CarPlay focus.
+/// Maintains a sub-audible 48 kHz infrasonic `AVQueuePlayer` + `AVPlayerLooper` stream with `.mixWithOthers`
+/// so iOS does not suspend lyric synchronization when exiting the app, locking the phone, or using CarPlay,
+/// and drives background lyric ticks via CoreMedia's hardware audio `CMTimebase`.
 /// Never ducks or interrupts Spotify / CarPlay audio.
 @MainActor
 final class BackgroundKeepAlive {
-    private var audioPlayer: AVAudioPlayer?
+    var onAudioTick: (() -> Void)?
+    private(set) var lastAudioError: String?
+
+    var isCurrentlyPlaying: Bool { (queuePlayer?.rate ?? 0) > 0 }
+    var currentRate: Float { queuePlayer?.rate ?? 0 }
+
+    private var queuePlayer: AVQueuePlayer?
+    private var playerLooper: AVPlayerLooper?
+    private var timeObserverToken: Any?
     private var isDesiredActive: Bool = false
-    private var isSessionActive: Bool = false
+    private var isSessionConfigured: Bool = false
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
@@ -39,9 +49,9 @@ final class BackgroundKeepAlive {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isDesiredActive else { return }
-                    self.isSessionActive = false
-                    if self.audioPlayer?.isPlaying != true {
-                        self.forceActivateAndPlay()
+                    if (self.queuePlayer?.rate ?? 0) == 0 {
+                        self.isSessionConfigured = false
+                        self.activateSessionAndPlay()
                     }
                 }
             }
@@ -55,10 +65,10 @@ final class BackgroundKeepAlive {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.audioPlayer = nil
-                    self.isSessionActive = false
+                    self.tearDownPlayer()
+                    self.isSessionConfigured = false
                     if self.isDesiredActive {
-                        self.forceActivateAndPlay()
+                        self.activateSessionAndPlay()
                     }
                 }
             }
@@ -71,8 +81,7 @@ final class BackgroundKeepAlive {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isDesiredActive else { return }
-                    self.forceActivateAndPlay()
+                    self?.ensurePlaying()
                 }
             }
         )
@@ -98,52 +107,76 @@ final class BackgroundKeepAlive {
 
     func startIfNeeded() {
         isDesiredActive = true
-        if !isSessionActive || audioPlayer == nil || audioPlayer?.isPlaying != true {
-            forceActivateAndPlay()
-        }
+        ensurePlaying()
     }
 
     func ensurePlaying() {
-        guard isDesiredActive, audioPlayer?.isPlaying != true else { return }
-        forceActivateAndPlay()
+        guard isDesiredActive else { return }
+        if isSessionConfigured, let player = queuePlayer, player.rate > 0 {
+            return
+        }
+        activateSessionAndPlay()
     }
 
-    func forceActivateAndPlay() {
+    func activateSessionAndPlay() {
         isDesiredActive = true
 
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            isSessionActive = true
+            isSessionConfigured = true
+            lastAudioError = nil
         } catch {
-            isSessionActive = false
+            isSessionConfigured = false
+            lastAudioError = error.localizedDescription
             return
         }
 
-        if audioPlayer == nil {
-            let wavData = Self.makeSubAudibleKeepAliveWavData(durationSeconds: 4, sampleRate: 16_000)
-            guard let player = try? AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue) else {
-                return
+        if queuePlayer == nil {
+            let url = Self.makeOrLoadKeepAliveWavURL()
+            let templateItem = AVPlayerItem(url: url)
+            let player = AVQueuePlayer()
+            player.preventsDisplaySleepDuringVideoPlayback = false
+            player.automaticallyWaitsToMinimizeStalling = false
+            player.volume = 0.05
+
+            let looper = AVPlayerLooper(player: player, templateItem: templateItem)
+            let interval = CMTime(seconds: 0.20, preferredTimescale: 600)
+            let token = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.onAudioTick?()
+                }
             }
-            player.numberOfLoops = -1
-            player.volume = 0.02
-            player.prepareToPlay()
-            audioPlayer = player
+
+            self.queuePlayer = player
+            self.playerLooper = looper
+            self.timeObserverToken = token
         }
 
-        if audioPlayer?.isPlaying != true {
-            audioPlayer?.play()
+        if (queuePlayer?.rate ?? 0) == 0 {
+            queuePlayer?.play()
         }
     }
 
     func stop() {
         isDesiredActive = false
-        isSessionActive = false
-        audioPlayer?.stop()
-        audioPlayer = nil
+        isSessionConfigured = false
+        tearDownPlayer()
         endBackgroundTaskIfNeeded()
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    private func tearDownPlayer() {
+        if let token = timeObserverToken, let player = queuePlayer {
+            player.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        playerLooper?.disableLooping()
+        playerLooper = nil
+        queuePlayer?.pause()
+        queuePlayer?.removeAllItems()
+        queuePlayer = nil
     }
 
     private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt?) {
@@ -153,7 +186,7 @@ final class BackgroundKeepAlive {
             return
         }
 
-        isSessionActive = false
+        isSessionConfigured = false
 
         switch type {
         case .began:
@@ -163,7 +196,7 @@ final class BackgroundKeepAlive {
             }
         case .ended:
             let _ = AVAudioSession.InterruptionOptions(rawValue: optionsRaw ?? 0)
-            forceActivateAndPlay()
+            activateSessionAndPlay()
         @unknown default:
             break
         }
@@ -179,18 +212,14 @@ final class BackgroundKeepAlive {
             }
         }
 
-        forceActivateAndPlay()
+        ensurePlaying()
 
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(for: .milliseconds(500))
             guard let self else { return }
-            if self.isDesiredActive {
-                self.forceActivateAndPlay()
-            }
-            try? await Task.sleep(for: .milliseconds(1400))
-            if self.isDesiredActive {
-                self.forceActivateAndPlay()
-            }
+            self.ensurePlaying()
+            try? await Task.sleep(for: .milliseconds(1000))
+            self.ensurePlaying()
             self.endBackgroundTaskIfNeeded()
         }
     }
@@ -200,6 +229,24 @@ final class BackgroundKeepAlive {
         let id = bgTaskID
         bgTaskID = .invalid
         UIApplication.shared.endBackgroundTask(id)
+    }
+
+    private static func makeOrLoadKeepAliveWavURL() -> URL {
+        let durationSeconds = 4
+        let sampleRate = 48_000
+        let expectedSize = 44 + (durationSeconds * sampleRate * 2)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("keepalive_48k.wav")
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? Int,
+           size == expectedSize {
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.none], ofItemAtPath: url.path)
+            return url
+        }
+
+        let wavData = makeSubAudibleKeepAliveWavData(durationSeconds: durationSeconds, sampleRate: sampleRate)
+        try? wavData.write(to: url, options: [.atomic, .noFileProtection])
+        return url
     }
 
     private static func makeSubAudibleKeepAliveWavData(durationSeconds: Int, sampleRate: Int) -> Data {
@@ -226,8 +273,9 @@ final class BackgroundKeepAlive {
         data.append(contentsOf: "data".utf8)
         data.appendLittleEndian(dataSize)
 
+        let omega = 2.0 * Double.pi * 20.0 / Double(sampleRate)
         for idx in 0..<sampleCount {
-            let sample: Int16 = (idx & 1 == 0) ? 2 : -2
+            let sample = Int16((sin(omega * Double(idx)) * 450.0).rounded())
             data.appendLittleEndian(sample)
         }
         return data

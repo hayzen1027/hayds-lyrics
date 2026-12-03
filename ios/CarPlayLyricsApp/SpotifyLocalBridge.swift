@@ -57,6 +57,7 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
     private var connectingStartedAt: Date?
     private var accessToken: String?
     private var appRemote: SPTAppRemote?
+    nonisolated(unsafe) private var protectedDataObserver: NSObjectProtocol?
 
     override init() {
         let bundled = (Bundle.main.object(forInfoDictionaryKey: "SpotifyClientID") as? String)?
@@ -73,8 +74,25 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
            let savedToken = String(data: tokenData, encoding: .utf8),
            !savedToken.isEmpty {
             self.accessToken = savedToken
+            Self.saveKeychain(data: tokenData, key: Self.tokenKeychainKey)
+        }
+
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reloadTokenIfNeeded()
+            }
         }
         rebuildAppRemote()
+    }
+
+    deinit {
+        if let protectedDataObserver {
+            NotificationCenter.default.removeObserver(protectedDataObserver)
+        }
     }
 
     var resolvedClientID: String {
@@ -165,8 +183,24 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         }
     }
 
+    func reloadTokenIfNeeded() {
+        guard accessToken == nil || accessToken?.isEmpty == true else { return }
+        guard let tokenData = Self.loadKeychain(key: Self.tokenKeychainKey),
+              let savedToken = String(data: tokenData, encoding: .utf8),
+              !savedToken.isEmpty else {
+            return
+        }
+        self.accessToken = savedToken
+        Self.saveKeychain(data: tokenData, key: Self.tokenKeychainKey)
+        appRemote?.connectionParameters.accessToken = savedToken
+        if UIApplication.shared.applicationState == .active {
+            connectIfPossible()
+        }
+    }
+
     /// Reconnects when a local IPC token is stored, with a 4.5s watchdog against wedged `isConnecting` states.
     func connectIfPossible() {
+        reloadTokenIfNeeded()
         if appRemote?.isConnected == true {
             isConnected = true
             isConnecting = false
@@ -196,6 +230,7 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
     }
 
     func resetConnectionWatchdogAndReconnect() {
+        reloadTokenIfNeeded()
         isConnecting = false
         connectingStartedAt = nil
         connectIfPossible()
@@ -333,6 +368,7 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: key,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: data
         ]
         SecItemAdd(query as CFDictionary, nil)
