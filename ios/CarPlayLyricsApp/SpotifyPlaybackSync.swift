@@ -1,6 +1,7 @@
 import ActivityKit
 import Combine
 import Foundation
+import SwiftUI
 import UIKit
 import WidgetKit
 
@@ -48,7 +49,9 @@ final class SpotifyPlaybackSync: ObservableObject {
     private let keepAlive = BackgroundKeepAlive()
 
     private var pollTask: Task<Void, Never>?
-    private var tickTask: Task<Void, Never>?
+    private var tickTimer: DispatchSourceTimer?
+    private var tickCount: Int = 0
+    private var pollIteration: Int = 0
 
     private var isLiveActivityEnabledByUser: Bool = true
     private var isRequestingActivity: Bool = false
@@ -76,10 +79,11 @@ final class SpotifyPlaybackSync: ObservableObject {
         localBridge.onConnectionChanged = { [weak self] connected in
             guard let self else { return }
             if connected {
-                self.keepAlive.startIfNeeded()
+                self.keepAlive.forceActivateAndPlay()
                 if self.currentTrack == nil {
                     self.statusText = "Connected — play a track in Spotify"
                 }
+                self.triggerLiveActivitySync(force: true)
             } else {
                 if self.currentTrack == nil {
                     self.statusText = self.localBridge.hasSavedToken
@@ -95,29 +99,45 @@ final class SpotifyPlaybackSync: ObservableObject {
     }
 
     func start() {
-        Task {
-            await Self.pruneActivities(keepOne: false)
-        }
+        guard pollTask == nil else { return }
         if localBridge.hasSavedToken {
             keepAlive.startIfNeeded()
         }
-        guard pollTask == nil else { return }
-        pollTask = Task { [weak self] in
-            await self?.runPollLoop()
-        }
-        tickTask = Task { [weak self] in
-            await self?.runTickLoop()
+        startTickTimer()
+        pollTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await Self.pruneActivities(keepOne: true)
+            if self.localBridge.hasSavedToken {
+                self.triggerLiveActivitySync(force: true)
+            }
+            await self.runPollLoop()
         }
     }
 
     func stop() {
         pollTask?.cancel()
         pollTask = nil
-        tickTask?.cancel()
-        tickTask = nil
+        stopTickTimer()
         activityUpdateTask?.cancel()
         activityUpdateTask = nil
         keepAlive.stop()
+    }
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            reconnectNow()
+            if localBridge.isWebTokenRejected && localBridge.hasSavedToken {
+                statusText = "Re-link Spotify in Settings to refresh locked-screen song changes"
+            }
+        case .inactive, .background:
+            if localBridge.hasSavedToken || currentTrack != nil {
+                keepAlive.forceActivateAndPlay()
+                triggerLiveActivitySync(force: true)
+            }
+        @unknown default:
+            break
+        }
     }
 
     /// Called when the app returns to foreground so any dropped local IPC socket recovers immediately.
@@ -179,7 +199,7 @@ final class SpotifyPlaybackSync: ObservableObject {
                 statusText = "Live Activities are disabled in iOS Settings."
                 return
             }
-            if currentTrack == nil {
+            if currentTrack == nil && !localBridge.hasSavedToken {
                 statusText = "Play a song on Spotify first to start CarPlay Live."
             } else {
                 triggerLiveActivitySync(force: true)
@@ -307,11 +327,14 @@ final class SpotifyPlaybackSync: ObservableObject {
 
     private func runPollLoop() async {
         while !Task.isCancelled {
+            pollIteration += 1
             if localBridge.isActuallyConnected {
-                localBridge.refreshStateNow()
+                if pollIteration % 2 == 0 {
+                    localBridge.refreshStateNow()
+                }
             } else {
-                if localBridge.hasSavedToken {
-                    keepAlive.startIfNeeded()
+                if localBridge.hasSavedToken || currentTrack != nil {
+                    keepAlive.ensurePlaying()
                 } else {
                     keepAlive.stop()
                 }
@@ -322,32 +345,69 @@ final class SpotifyPlaybackSync: ObservableObject {
 
                 if let token = localBridge.currentAccessToken,
                    !token.isEmpty,
-                   Date() >= rateLimitedUntil,
-                   Date().timeIntervalSince(lastLocalSnapshotAt) >= 6.0,
-                   Date().timeIntervalSince(lastWebFallbackPollAt) >= 10.0 {
-                    lastWebFallbackPollAt = Date()
-                    await pollWebAPIFallback(token: token)
-                }
-            }
-            try? await Task.sleep(for: .seconds(4))
-        }
-    }
+                   !localBridge.isWebTokenRejected,
+                   Date() >= rateLimitedUntil {
+                    let now = Date()
+                    let fallbackInterval: TimeInterval
+                    if isPlaying, let track = currentTrack, (track.durationMs - currentPositionMs(at: now)) <= 1_800 {
+                        fallbackInterval = 2.5
+                    } else if now.timeIntervalSince(lastLocalSnapshotAt) < 12.0 {
+                        fallbackInterval = 3.0
+                    } else if currentTrack == nil {
+                        fallbackInterval = 6.0
+                    } else {
+                        fallbackInterval = 8.0
+                    }
 
-    private func runTickLoop() async {
-        while !Task.isCancelled {
-            let now = Date()
-            if currentTrack != nil {
-                let pos = currentPositionMs(at: now)
-                displayPositionMs = pos
-                if let lines = lyrics?.lines, !lines.isEmpty {
-                    let nextIdx = LRCParser.activeLineIndex(in: lines, positionMs: pos, userOffsetMs: userOffsetMs)
-                    if nextIdx != activeLineIndex {
-                        activeLineIndex = nextIdx
-                        triggerLiveActivitySync(force: false)
+                    if now.timeIntervalSince(lastWebFallbackPollAt) >= fallbackInterval {
+                        lastWebFallbackPollAt = now
+                        await pollWebAPIFallback(token: token)
                     }
                 }
             }
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func startTickTimer() {
+        stopTickTimer()
+        tickCount = 0
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150), leeway: .milliseconds(25))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleTick()
+            }
+        }
+        timer.resume()
+        tickTimer = timer
+    }
+
+    private func stopTickTimer() {
+        tickTimer?.cancel()
+        tickTimer = nil
+    }
+
+    private func handleTick() {
+        tickCount += 1
+        if tickCount % 20 == 0, (localBridge.hasSavedToken || currentTrack != nil) {
+            keepAlive.ensurePlaying()
+        }
+
+        let now = Date()
+        if currentTrack != nil {
+            let pos = currentPositionMs(at: now)
+            displayPositionMs = pos
+            if let lines = lyrics?.lines, !lines.isEmpty {
+                let nextIdx = LRCParser.activeLineIndex(in: lines, positionMs: pos, userOffsetMs: userOffsetMs)
+                if nextIdx != activeLineIndex {
+                    activeLineIndex = nextIdx
+                    triggerLiveActivitySync(force: false)
+                }
+            }
+            if isPlaying && now.timeIntervalSince(lastActivityPushAt) >= 12.0 {
+                triggerLiveActivitySync(force: true)
+            }
         }
     }
 
@@ -358,6 +418,7 @@ final class SpotifyPlaybackSync: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.networkServiceType = .responsiveData
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         let started = Date()
@@ -380,6 +441,7 @@ final class SpotifyPlaybackSync: ObservableObject {
                 return
             }
             if http.statusCode == 401 || http.statusCode == 403 {
+                localBridge.notifyWebTokenRejected()
                 return
             }
             guard (200..<300).contains(http.statusCode) else { return }
@@ -424,13 +486,14 @@ final class SpotifyPlaybackSync: ObservableObject {
         WidgetCenter.shared.reloadTimelines(ofKind: "CarPlayLyricsWidget")
     }
 
-    /// Non-blocking, coalescing Live Activity dispatcher; safe to invoke from the 120ms tick loop.
+    /// Non-blocking, coalescing Live Activity dispatcher; safe to invoke from the 150ms tick timer.
     private func triggerLiveActivitySync(force: Bool) {
-        guard isLiveActivityEnabledByUser, currentTrack != nil else { return }
+        guard isLiveActivityEnabledByUser, (currentTrack != nil || localBridge.hasSavedToken) else { return }
 
+        let targetTrackId = currentTrack?.id ?? "__idle__"
         if !force,
            lastSyncedLineForActivity == activeLineIndex,
-           lastSyncedTrackIdForActivity == currentTrack?.id,
+           lastSyncedTrackIdForActivity == targetTrackId,
            lastSyncedPlayingForActivity == isPlaying {
             return
         }
@@ -451,7 +514,8 @@ final class SpotifyPlaybackSync: ObservableObject {
                 let isForced = self.pendingForceActivityUpdate
                 self.pendingForceActivityUpdate = false
 
-                guard self.isLiveActivityEnabledByUser, let track = self.currentTrack else {
+                guard self.isLiveActivityEnabledByUser,
+                      (self.currentTrack != nil || self.localBridge.hasSavedToken) else {
                     break
                 }
 
@@ -465,18 +529,21 @@ final class SpotifyPlaybackSync: ObservableObject {
 
                 guard !Task.isCancelled,
                       self.isLiveActivityEnabledByUser,
-                      self.currentTrack != nil else {
+                      (self.currentTrack != nil || self.localBridge.hasSavedToken) else {
                     break
                 }
 
                 let state = self.buildActivityContentState(at: Date())
                 self.lastSyncedLineForActivity = self.activeLineIndex
-                self.lastSyncedTrackIdForActivity = track.id
+                self.lastSyncedTrackIdForActivity = self.currentTrack?.id ?? "__idle__"
                 self.lastSyncedPlayingForActivity = self.isPlaying
                 self.lastActivityPushAt = Date()
 
-                let canRequest = (UIApplication.shared.applicationState == .active) && !self.isRequestingActivity
-                if canRequest && Activity<LyricsActivityAttributes>.activities.isEmpty {
+                let canRequest = (UIApplication.shared.applicationState != .background) && !self.isRequestingActivity
+                let hasUsableActivity = Activity<LyricsActivityAttributes>.activities.contains {
+                    $0.activityState == .active || $0.activityState == .stale
+                }
+                if canRequest && !hasUsableActivity {
                     self.isRequestingActivity = true
                 }
                 let running = await Self.syncSingleActivity(state: state, canRequestNew: canRequest)
@@ -494,16 +561,18 @@ final class SpotifyPlaybackSync: ObservableObject {
             return false
         }
 
-        let existing = Activity<LyricsActivityAttributes>.activities
-        if existing.count > 1 {
-            for duplicate in existing.dropFirst() {
+        let usable = Activity<LyricsActivityAttributes>.activities.filter {
+            $0.activityState == .active || $0.activityState == .stale
+        }
+        if usable.count > 1 {
+            for duplicate in usable.dropFirst() {
                 await duplicate.end(nil, dismissalPolicy: .immediate)
             }
         }
 
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(300))
 
-        if let active = existing.first {
+        if let active = usable.first {
             await active.update(content)
             return true
         }
@@ -533,18 +602,31 @@ final class SpotifyPlaybackSync: ObservableObject {
     }
 
     private func buildActivityContentState(at date: Date) -> LyricsActivityAttributes.ContentState {
+        guard let track = currentTrack else {
+            return LyricsActivityAttributes.ContentState(
+                trackTitle: "Hayd's Lyrics",
+                artistName: "Spotify Linked",
+                currentLine: "Play any song in Spotify",
+                translatedLine: nil,
+                nextLine: "Lyrics sync here automatically",
+                direction: .ltr,
+                isPlaying: false,
+                progress: 0.0
+            )
+        }
+
         let lines = lyrics?.lines ?? []
         let pos = currentPositionMs(at: date)
         let idx = LRCParser.activeLineIndex(in: lines, positionMs: pos, userOffsetMs: userOffsetMs)
         let current = idx.flatMap { lines.indices.contains($0) ? lines[$0] : nil }
         let next = idx.flatMap { lines.indices.contains($0 + 1) ? lines[$0 + 1] : nil }
 
-        let duration = max(1, currentTrack?.durationMs ?? 1)
+        let duration = max(1, track.durationMs)
         let progress = min(1.0, max(0.0, Double(pos) / Double(duration)))
 
         return LyricsActivityAttributes.ContentState(
-            trackTitle: currentTrack?.name ?? "Hayd's Lyrics",
-            artistName: currentTrack?.artists ?? "",
+            trackTitle: track.name,
+            artistName: track.artists,
             currentLine: current?.text ?? (lyrics?.isInstrumental == true ? "♪ Instrumental ♪" : "♪ … ♪"),
             translatedLine: showTranslation ? current?.translatedText : nil,
             nextLine: next?.text,

@@ -22,11 +22,13 @@ struct LocalPlayerSnapshot: Sendable, Equatable {
 final class SpotifyLocalBridge: NSObject, ObservableObject {
     static let redirectURIString = "carplaylyrics://callback"
     private static let redirectURI = URL(string: redirectURIString)!
-    private static let tokenKeychainKey = "spotify_app_remote_token"
+    private static let legacyTokenKeychainKey = "spotify_app_remote_token"
+    private static let tokenKeychainKey = "spotify_app_remote_token_v2"
     private static let clientIdDefaultsKey = "spotify_client_id"
 
     @Published private(set) var isConnected: Bool = false
     @Published private(set) var isConnecting: Bool = false
+    @Published private(set) var isWebTokenRejected: Bool = false
     @Published private(set) var currentArtwork: UIImage?
     @Published var lastError: String?
 
@@ -66,6 +68,7 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
         self.customClientID = isConfiguredInBuild ? bundled : savedCustom
 
         super.init()
+        Self.deleteKeychain(key: Self.legacyTokenKeychainKey)
         if let tokenData = Self.loadKeychain(key: Self.tokenKeychainKey),
            let savedToken = String(data: tokenData, encoding: .utf8),
            !savedToken.isEmpty {
@@ -143,6 +146,7 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
 
         if let token = params[SPTAppRemoteAccessTokenKey], !token.isEmpty {
             self.accessToken = token
+            self.isWebTokenRejected = false
             if let data = token.data(using: .utf8) {
                 Self.saveKeychain(data: data, key: Self.tokenKeychainKey)
             }
@@ -209,12 +213,17 @@ final class SpotifyLocalBridge: NSObject, ObservableObject {
     func unlinkSpotifyApp() {
         disconnectIfConnected()
         accessToken = nil
+        isWebTokenRejected = false
         currentArtwork = nil
         lastArtworkTrackURI = ""
         inFlightArtworkURI = ""
         lastError = nil
         Self.deleteKeychain(key: Self.tokenKeychainKey)
         onUnlinked?()
+    }
+
+    func notifyWebTokenRejected() {
+        isWebTokenRejected = true
     }
 
     /// Polls lightweight player state only; artwork is fetched on `@MainActor` solely when the track changes.

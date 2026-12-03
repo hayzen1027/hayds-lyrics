@@ -20,9 +20,7 @@ struct CarPlayLyricsApp: App {
                     sync.reconnectNow()
                 }
                 .onChange(of: scenePhase) { _, newPhase in
-                    if newPhase == .active {
-                        sync.reconnectNow()
-                    }
+                    sync.handleScenePhaseChange(newPhase)
                 }
                 .onOpenURL { url in
                     localBridge.handleRedirectURL(url)
